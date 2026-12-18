@@ -6,7 +6,6 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -14,12 +13,186 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: 8.7
-      - name: Find project folder
-        run: echo "DIR=$(dirname "$(find . -name settings.gradle | head -1)")" >> $GITHUB_ENV
+      - name: Create project files
+        run: |
+          mkdir -p "$RUNNER_TEMP/proj" && cd "$RUNNER_TEMP/proj"
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "IconChanger"
+          include(":app")
+          EOF
+          cat > build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+              id 'org.jetbrains.kotlin.android' version '1.9.24' apply false
+          }
+          EOF
+          cat > gradle.properties <<'EOF'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx2048m
+          EOF
+          mkdir -p app
+          cat > app/build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application'
+              id 'org.jetbrains.kotlin.android'
+          }
+          android {
+              namespace 'com.example.iconchanger'
+              compileSdk 34
+              defaultConfig {
+                  applicationId "com.example.iconchanger"
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 1
+                  versionName "1.0"
+              }
+              compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+              kotlinOptions { jvmTarget = '17' }
+          }
+          dependencies {
+              implementation 'androidx.core:core-ktx:1.13.1'
+              implementation 'androidx.appcompat:appcompat:1.7.0'
+          }
+          EOF
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <queries>
+                  <intent>
+                      <action android:name="android.intent.action.MAIN" />
+                      <category android:name="android.intent.category.LAUNCHER" />
+                  </intent>
+              </queries>
+              <application
+                  android:label="Icon Changer"
+                  android:theme="@style/Theme.AppCompat.Light.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+          mkdir -p app/src/main/java/com/example/iconchanger
+          cat > app/src/main/java/com/example/iconchanger/MainActivity.kt <<'EOF'
+          package com.example.iconchanger
+
+          import android.content.Intent
+          import android.graphics.Bitmap
+          import android.graphics.BitmapFactory
+          import android.graphics.Color
+          import android.graphics.drawable.Drawable
+          import android.net.Uri
+          import android.os.Bundle
+          import android.view.Gravity
+          import android.view.View
+          import android.view.ViewGroup
+          import android.widget.*
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.appcompat.app.AppCompatActivity
+          import androidx.core.content.pm.ShortcutInfoCompat
+          import androidx.core.content.pm.ShortcutManagerCompat
+          import androidx.core.graphics.drawable.IconCompat
+
+          class MainActivity : AppCompatActivity() {
+
+              data class AppItem(val label: String, val pkg: String, val icon: Drawable)
+
+              private var selected: AppItem? = null
+
+              private val picker = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+                  val app = selected
+                  if (uri != null && app != null) createShortcut(app, uri)
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+
+                  val pm = packageManager
+                  val launcher = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                  val apps = pm.queryIntentActivities(launcher, 0)
+                      .map { AppItem(it.loadLabel(pm).toString(), it.activityInfo.packageName, it.loadIcon(pm)) }
+                      .distinctBy { it.pkg }
+                      .sortedBy { it.label.lowercase() }
+
+                  val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                  val title = TextView(this).apply {
+                      text = "অ্যাপ বেছে নিন, তারপর ছবি দিন"
+                      textSize = 18f
+                      setPadding(32, 48, 32, 24)
+                  }
+                  val list = ListView(this)
+                  root.addView(title)
+                  root.addView(list)
+                  setContentView(root)
+
+                  list.adapter = object : ArrayAdapter<AppItem>(this, 0, apps) {
+                      override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                          val item = getItem(position)!!
+                          val row = LinearLayout(context).apply {
+                              orientation = LinearLayout.HORIZONTAL
+                              gravity = Gravity.CENTER_VERTICAL
+                              setPadding(32, 20, 32, 20)
+                          }
+                          row.addView(ImageView(context).apply {
+                              setImageDrawable(item.icon)
+                              layoutParams = LinearLayout.LayoutParams(112, 112)
+                          })
+                          row.addView(TextView(context).apply {
+                              text = item.label
+                              textSize = 16f
+                              setTextColor(Color.BLACK)
+                              setPadding(32, 0, 0, 0)
+                          })
+                          return row
+                      }
+                  }
+
+                  list.setOnItemClickListener { _, _, position, _ ->
+                      selected = apps[position]
+                      picker.launch("image/*")
+                  }
+              }
+
+              private fun createShortcut(app: AppItem, uri: Uri) {
+                  if (!ShortcutManagerCompat.isRequestPinShortcutSupported(this)) {
+                      Toast.makeText(this, "আপনার লঞ্চার শর্টকাট সাপোর্ট করে না", Toast.LENGTH_LONG).show()
+                      return
+                  }
+                  val bitmap = loadSquareBitmap(uri, 256) ?: run {
+                      Toast.makeText(this, "ছবি লোড হয়নি", Toast.LENGTH_SHORT).show()
+                      return
+                  }
+                  val launchIntent = packageManager.getLaunchIntentForPackage(app.pkg)?.apply {
+                      action = Intent.ACTION_MAIN
+                  } ?: return
+
+                  val info = ShortcutInfoCompat.Builder(this, "${app.pkg}_${System.currentTimeMillis()}")
+                      .setShortLabel(app.label)
+                      .setIcon(IconCompat.createWithBitmap(bitmap))
+                      .setIntent(launchIntent)
+                      .build()
+                  ShortcutManagerCompat.requestPinShortcut(this, info, null)
+              }
+
+              private fun loadSquareBitmap(uri: Uri, size: Int): Bitmap? {
+                  val src = contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) } ?: return null
+                  val side = minOf(src.width, src.height)
+                  val x = (src.width - side) / 2
+                  val y = (src.height - side) / 2
+                  val cropped = Bitmap.createBitmap(src, x, y, side, side)
+                  return Bitmap.createScaledBitmap(cropped, size, size, true)
+              }
+          }
+          EOF
       - name: Build
-        run: gradle assembleDebug
-        working-directory: ${{ env.DIR }}
+        run: cd "$RUNNER_TEMP/proj" && gradle assembleDebug
       - uses: actions/upload-artifact@v4
         with:
           name: IconChanger-apk
-          path: ${{ env.DIR }}/app/build/outputs/apk/debug/app-debug.apk
+          path: ${{ runner.temp }}/proj/app/build/outputs/apk/debug/app-debug.apk
